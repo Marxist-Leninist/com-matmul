@@ -46,8 +46,8 @@ def handle(name, args):
         return {"name": "COM Matrix Multiplication", "version": "1.0.0",
                 "author": "Scott Bisset / OpenTransformers Ltd",
                 "method": "Single-level Strassen + contiguous packing + in-place ops",
-                "benchmarks": {"2048": "1.7x faster than Strassen", "4096": "5.7x faster",
-                               "6144": "9.4x faster", "8192": "matches NumPy BLAS (0.99x)"}}
+                "benchmarks": {"2048": "1.6x faster than Strassen", "4096": "2.8x faster",
+                               "6144": "4.0x faster", "8192": "8.9x faster than Strassen"}}
 
 class H(BaseHTTPRequestHandler):
     def do_POST(self):

@@ -47,7 +47,7 @@ def com_matmul(A, B):
     m = B.shape[1]
     
     # Non-square or small: numpy BLAS direct
-    if n != k or k != m or n < 1024:
+    if n != k or k != m or n < 2048:
         return np.matmul(A, B)
     
     # Odd size: pad
