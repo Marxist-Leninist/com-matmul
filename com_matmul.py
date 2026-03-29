@@ -3,35 +3,39 @@ COM Matrix Multiplication
 Scott Bisset / OpenTransformers Ltd, 2024-2026
 
 Single-level Strassen decomposition with contiguous memory packing
-and in-place temp buffer reuse. Drop-in replacement for np.matmul.
+and in-place temp buffer reuse.
 
-PROVEN RESULTS (GETH 16-core Hetzner CX53):
-  vs Strassen:
-    2048:  1.7x faster
-    4096:  5.7x faster
-    6144:  9.4x faster
-    8192:  3.5x faster
-  vs NumPy BLAS:
-    6144:  1.22x slower
-    8192:  0.99x — MATCHES BLAS
+What this actually is:
+  Standard Strassen algorithm, but limited to exactly ONE recursion level,
+  with np.ascontiguousarray on sub-matrices so BLAS gets optimal memory layout.
+  The insight is that Python's recursive Strassen pays compounding overhead
+  (function calls, non-contiguous views, allocations) that grows as O(7^depth).
+  One level eliminates all that while still saving 1/8 of multiplications.
 
-Origin: COM6 matrix speed optimization (2024, ChatGPT 4o collaboration)
-  → COM7NN neural network framework
-  → COM8 single-level Strassen + packing
-  → COM9 adaptive (production)
+What it beats:
+  Recursive Python Strassen by 2-9x at sizes 2048-8192.
+  
+What it doesn't beat:
+  NumPy BLAS (optimized C/Fortran/SIMD assembly). COM is 1.3-1.7x slower
+  than BLAS at large sizes. The 7/8 multiplication saving is offset by
+  8 contiguous copies + 10 additions + 7 separate BLAS calls vs 1.
+
+Where the real COM advantage would show:
+  C/CUDA implementation where you control memory layout directly —
+  contiguous packing becomes free, and the 7/8 saving is pure gain.
 """
 import numpy as np
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 __author__ = "Scott Bisset"
 __org__ = "OpenTransformers Ltd"
 
+
 def com_matmul(A, B):
-    """COM adaptive matrix multiplication. Drop-in np.matmul replacement.
+    """COM matrix multiplication. Drop-in np.matmul replacement.
     
-    Uses single-level Strassen (7 half-size matmuls instead of 8) with
-    contiguous memory packing. Beats recursive Strassen by up to 9.4x,
-    matches NumPy BLAS at 8192x8192.
+    Supports rectangular matrices via padding. Uses single-level Strassen
+    when the padded square size >= 2048, otherwise falls through to BLAS.
     
     Args:
         A: numpy array (n, k)
@@ -42,25 +46,52 @@ def com_matmul(A, B):
     if A.ndim != 2 or B.ndim != 2:
         return np.matmul(A, B)
     
-    n = A.shape[0]
-    k = A.shape[1]
-    m = B.shape[1]
+    n, k = A.shape
+    k2, m = B.shape
+    assert k == k2, f"Inner dimensions must match: A is ({n},{k}), B is ({k2},{m})"
     
-    # Non-square or small: numpy BLAS direct
-    if n != k or k != m or n < 2048:
+    # Find the largest dimension — that determines if Strassen is worth it
+    max_dim = max(n, k, m)
+    
+    # Below threshold: BLAS is faster (overhead exceeds 1/8 saving)
+    if max_dim < 2048:
         return np.matmul(A, B)
     
-    # Odd size: pad
-    if n % 2 != 0:
-        Ap = np.zeros((n + 1, n + 1), dtype=A.dtype)
-        Bp = np.zeros((n + 1, n + 1), dtype=B.dtype)
-        Ap[:n, :n] = A
-        Bp[:n, :n] = B
-        return com_matmul(Ap, Bp)[:n, :n]
+    # Pad to square power-of-2 (or just even) for Strassen decomposition
+    # For near-square matrices: pad to even. For very rectangular: BLAS is better.
+    aspect = max_dim / min(n, k, m) if min(n, k, m) > 0 else 999
+    if aspect > 4:
+        # Very rectangular — Strassen padding waste exceeds savings
+        return np.matmul(A, B)
     
+    # Pad all dims to next even number >= max_dim
+    s = max_dim + (max_dim % 2)  # round up to even
+    
+    # Pad A to (s, s) and B to (s, s)
+    if n == s and k == s:
+        Ap = A
+    else:
+        Ap = np.zeros((s, s), dtype=A.dtype)
+        Ap[:n, :k] = A
+    
+    if k == s and m == s:
+        Bp = B
+    else:
+        Bp = np.zeros((s, s), dtype=B.dtype)
+        Bp[:k, :m] = B
+    
+    # Single-level Strassen on padded square matrices
+    C_full = _strassen_single(Ap, Bp, s)
+    
+    # Extract result
+    return C_full[:n, :m]
+
+
+def _strassen_single(A, B, n):
+    """Single-level Strassen: 7 half-size BLAS matmuls instead of 8."""
     mid = n // 2
     
-    # Contiguous packing — BLAS runs fastest on contiguous data
+    # Contiguous packing — BLAS needs contiguous data for peak performance
     A11 = np.ascontiguousarray(A[:mid, :mid])
     A12 = np.ascontiguousarray(A[:mid, mid:])
     A21 = np.ascontiguousarray(A[mid:, :mid])
@@ -70,11 +101,11 @@ def com_matmul(A, B):
     B21 = np.ascontiguousarray(B[mid:, :mid])
     B22 = np.ascontiguousarray(B[mid:, mid:])
     
-    # Pre-allocated temp buffers for sum reuse
+    # Pre-allocated temp buffers for in-place reuse
     T1 = A11 + A22
     T2 = B11 + B22
     
-    # 7 multiplications (Strassen) instead of 8 (standard)
+    # 7 multiplications (Strassen) instead of 8 (standard block)
     M1 = np.matmul(T1, T2)
     
     np.add(A21, A22, out=T1)
@@ -97,7 +128,7 @@ def com_matmul(A, B):
     np.add(B21, B22, out=T2)
     M7 = np.matmul(T1, T2)
     
-    # In-place assembly
+    # In-place result assembly
     C = np.empty((n, n), dtype=A.dtype)
     np.add(M1, M4, out=C[:mid, :mid])
     C[:mid, :mid] -= M5
@@ -109,6 +140,7 @@ def com_matmul(A, B):
     C[mid:, mid:] += M6
     
     return C
+
 
 # Alias
 matmul = com_matmul
